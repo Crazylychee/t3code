@@ -33,6 +33,9 @@ import {
 
 const WORKER_CLOSE_TIMEOUT = Duration.seconds(3);
 const WORKER_EXIT_TIMEOUT = Duration.seconds(2);
+// A healthy open on this machine finishes in under a minute. Agent.resume can otherwise
+// never return and keeps the shared worker wedged, so the turn stays on "Starting".
+const AGENT_OPEN_TIMEOUT = Duration.seconds(90);
 const MAX_STDERR_CHARS = 8_192;
 
 export interface CursorSdkWorkerLaunch {
@@ -816,28 +819,46 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
             Effect.ensuring(releaseWorker(lease)),
           );
         return yield* Effect.gen(function* () {
-          const openedAgent = (yield* worker.requestWithId(
-            sessionId,
-            {
-              id: sessionId,
-              type: "open",
-              operation: input.operation,
-              ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
-              ...(input.storeCwd === undefined ? {} : { storeCwd: input.storeCwd }),
-              options: input.options,
-              threadId: input.threadId,
-              providerSessionId: input.providerSessionId,
-            },
-            `agent.${input.operation}`,
-            {
-              onTransmitting: () => {
-                openTransmitted = true;
+          const openTimedOut = new CursorAgentSdk.CursorAgentSdkRunnerError({
+            method: `agent.${input.operation}`,
+            cause: new Error(
+              "Cursor SDK worker did not finish opening the agent within 90 seconds.",
+            ),
+          });
+          const openedAgent = (yield* worker
+            .requestWithId(
+              sessionId,
+              {
+                id: sessionId,
+                type: "open",
+                operation: input.operation,
+                ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
+                ...(input.storeCwd === undefined ? {} : { storeCwd: input.storeCwd }),
+                options: input.options,
+                threadId: input.threadId,
+                providerSessionId: input.providerSessionId,
               },
-              onWorkerRejected: () => {
-                openRejected = true;
+              `agent.${input.operation}`,
+              {
+                onTransmitting: () => {
+                  openTransmitted = true;
+                },
+                onWorkerRejected: () => {
+                  openRejected = true;
+                },
               },
-            },
-          )) as { readonly agentId: string };
+            )
+            .pipe(
+              Effect.timeoutFail({
+                duration: AGENT_OPEN_TIMEOUT,
+                onTimeout: () => openTimedOut,
+              }),
+              // The hung Agent.resume sits inside the one shared worker. Failing this
+              // call is not enough; the process has to die so the next turn can start.
+              Effect.tapError((error) =>
+                error === openTimedOut ? worker.close(false).pipe(Effect.ignore) : Effect.void,
+              ),
+            )) as { readonly agentId: string };
           opened = true;
 
           const agentId = openedAgent.agentId;
