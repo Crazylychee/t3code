@@ -849,15 +849,18 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
               },
             )
             .pipe(
-              Effect.timeoutFail({
+              // Effect 4 has timeoutOrElse, not timeoutFail. Calling the missing
+              // function throws before the worker is asked to open the agent.
+              Effect.timeoutOrElse({
                 duration: AGENT_OPEN_TIMEOUT,
-                onTimeout: () => openTimedOut,
+                orElse: () =>
+                  // The hung Agent.resume sits inside the one shared worker. Failing
+                  // this call is not enough; the process has to die so the next turn
+                  // can start.
+                  worker
+                    .close(false)
+                    .pipe(Effect.ignore, Effect.andThen(Effect.fail(openTimedOut))),
               }),
-              // The hung Agent.resume sits inside the one shared worker. Failing this
-              // call is not enough; the process has to die so the next turn can start.
-              Effect.tapError((error) =>
-                error === openTimedOut ? worker.close(false).pipe(Effect.ignore) : Effect.void,
-              ),
             )) as { readonly agentId: string };
           opened = true;
 
