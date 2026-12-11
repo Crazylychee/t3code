@@ -2,6 +2,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ProviderUsageScan } from "@t3tools/provider-core/server/usage";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -29,6 +30,7 @@ import {
 } from "./accountCache.ts";
 import * as CursorAccountReader from "./CursorAccountReader.ts";
 import { readStoredCursorApiKey } from "./credentialStore.ts";
+import { newestCursorTimestampMs, readCursorLocalSdkUsage } from "./localSdkUsage.ts";
 
 const CURSOR_ACCOUNT_READ_ERROR = "Cursor account usage could not be read.";
 
@@ -58,6 +60,7 @@ const make = Effect.gen(function* () {
   const host = yield* ProviderHost.ProviderHost;
   const accountReader = yield* CursorAccountReader.CursorAccountReader;
   const digest = yield* Digest.Digest;
+  const home = yield* HostProcess.HomeDirectory;
 
   const cachePath = path.join(host.paths.stateDir, CURSOR_ACCOUNT_CACHE_FILE_NAME);
   const caches = new Map<string, CursorAccountCache>();
@@ -277,6 +280,7 @@ const make = Effect.gen(function* () {
             ),
       );
       const uniqueApiKeys = [...new Set(apiKeys.filter((apiKey) => apiKey !== undefined))];
+      const accountSources: ProviderUsageScan[] = [];
       if (uniqueApiKeys.length > 0) {
         const sources: ReadonlyArray<ProviderUsageScan | null> = yield* Effect.forEach(
           uniqueApiKeys,
@@ -302,9 +306,16 @@ const make = Effect.gen(function* () {
             byAccount.set(source.dir, source);
           }
         }
-        return [...byAccount.values()];
+        accountSources.push(...byAccount.values());
       }
-      return [];
+      // Account history is authoritative when it has the run. An empty history still
+      // leaves the SDK's local token totals to count.
+      const localSources = yield* readCursorLocalSdkUsage({
+        home,
+        windowStartMs,
+        remoteNewestMs: newestCursorTimestampMs(accountSources),
+      });
+      return [...accountSources, ...localSources];
     },
   );
 
